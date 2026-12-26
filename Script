@@ -1,0 +1,604 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Config = {
+	RoleESP = true,
+	GunESP = true,
+	SmoothMode = false,
+	AutoCollectMoney = false,
+	CollectRadius = 2000,
+	SpawnMaxDist = 650,
+	MenuKey = Enum.KeyCode.RightShift,
+}
+
+local isUnloaded = false
+local isBusy = false
+local isScanning = false
+local menuOpen = true
+local togglingMenu = false
+local connections = {}
+local espEntries = {}
+local gunBillboards = {}
+local cachedGuns = {}
+local cachedMoney = {}
+local savedLighting = nil
+
+local function track(conn)
+	if conn then table.insert(connections, conn) end
+	return conn
+end
+
+local function notify(txt)
+	print("[VoidWare MM2] " .. tostring(txt))
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "VoidWare MM2",
+			Text = tostring(txt),
+			Duration = 2,
+		})
+	end)
+end
+
+local function getGuiParent()
+	local ok, ui = pcall(function() return gethui and gethui() end)
+	if ok and ui then return ui end
+	return LocalPlayer:WaitForChild("PlayerGui", 15)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then return end
+
+pcall(function()
+	local old = guiParent:FindFirstChild("VoidWareMM2UI")
+	if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "VoidWareMM2UI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = guiParent
+
+-- ==================== INTRO ====================
+do
+	local bg = Instance.new("Frame")
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.BackgroundColor3 = Color3.fromRGB(5, 6, 10)
+	bg.BorderSizePixel = 0
+	bg.ZIndex = 998
+	bg.Parent = gui
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.fromScale(0.75, 0.2)
+	lbl.Position = UDim2.fromScale(0.125, 0.4)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = "VOIDWARE // MM2"
+	lbl.TextColor3 = Color3.fromRGB(0, 255, 255)
+	lbl.TextStrokeColor3 = Color3.fromRGB(168, 85, 247)
+	lbl.TextStrokeTransparency = 0.2
+	lbl.TextScaled = true
+	lbl.Font = Enum.Font.GothamBlack
+	lbl.ZIndex = 999
+	lbl.Parent = bg
+
+	task.delay(0.45, function()
+		if isUnloaded then pcall(function() bg:Destroy() end); return end
+		local t1 = TweenService:Create(bg, TweenInfo.new(0.25, Enum.EasingStyle.Quint), { BackgroundTransparency = 1 })
+		local t2 = TweenService:Create(lbl, TweenInfo.new(0.22, Enum.EasingStyle.Quint), { TextTransparency = 1, TextStrokeTransparency = 1 })
+		t1:Play(); t2:Play()
+		t1.Completed:Once(function() pcall(function() bg:Destroy() end) end)
+	end)
+end
+
+-- ==================== SMOOTH MODE ====================
+local function applySmoothMode(enable)
+	if enable then
+		if not savedLighting then
+			savedLighting = {
+				GlobalShadows = Lighting.GlobalShadows,
+				FogEnd = Lighting.FogEnd,
+				Brightness = Lighting.Brightness,
+			}
+		end
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 1e6
+			for _, v in ipairs(Lighting:GetChildren()) do
+				if v:IsA("PostEffect") then
+					if v:GetAttribute("VW_Orig") == nil then v:SetAttribute("VW_Orig", v.Enabled) end
+					v.Enabled = false
+				end
+			end
+			if settings and settings().Rendering then
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end
+		end)
+	elseif savedLighting then
+		pcall(function()
+			Lighting.GlobalShadows = savedLighting.GlobalShadows
+			Lighting.FogEnd = savedLighting.FogEnd
+			Lighting.Brightness = savedLighting.Brightness
+			for _, v in ipairs(Lighting:GetChildren()) do
+				if v:IsA("PostEffect") and v:GetAttribute("VW_Orig") ~= nil then
+					v.Enabled = v:GetAttribute("VW_Orig")
+				end
+			end
+		end)
+	end
+end
+
+-- ==================== HELPERS ====================
+local function findTool(plr, kind)
+	local function scan(c)
+		if not c then return nil end
+		for _, item in ipairs(c:GetChildren()) do
+			if item:IsA("Tool") then
+				local n = string.lower(item.Name)
+				if kind == "knife" and string.find(n, "knife", 1, true) then return item end
+				if kind == "gun" and (string.find(n, "gun", 1, true) or string.find(n, "revolver", 1, true)) then return item end
+			end
+		end
+		return nil
+	end
+	return scan(plr.Character) or scan(plr:FindFirstChild("Backpack"))
+end
+
+local function getRoleInfo(plr)
+	if findTool(plr, "knife") then return "MURDER", Color3.fromRGB(244, 63, 94) end
+	if findTool(plr, "gun") then return "SHERIFF", Color3.fromRGB(56, 189, 248) end
+	return "INNOCENT", Color3.fromRGB(52, 211, 153)
+end
+
+local function getRolePlayers()
+	local murder, sheriff = nil, nil
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			if findTool(plr, "knife") then murder = plr end
+			if findTool(plr, "gun") then sheriff = plr end
+		end
+	end
+	return murder, sheriff
+end
+
+local MONEY_KW = { "coin", "money", "cash", "token", "candy", "beachball", "egg", "gem", "snowflake" }
+
+local function extractPart(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart end
+		return inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function hasMoneyName(name)
+	local n = string.lower(name)
+	for _, kw in ipairs(MONEY_KW) do
+		if string.find(n, kw, 1, true) then return true end
+	end
+	return false
+end
+
+local statusLbl
+
+local function rebuildWorldCache()
+	if isScanning then return end
+	isScanning = true
+
+	local guns, money, seen = {}, {}, {}
+	local function addMoney(inst)
+		local p = extractPart(inst)
+		if p and not seen[p] then
+			seen[p] = true
+			table.insert(money, p)
+		end
+	end
+
+	local coinContainer = Workspace:FindFirstChild("CoinContainer")
+	if coinContainer then
+		local desc = coinContainer:GetDescendants()
+		for i, inst in ipairs(desc) do
+			if inst:IsA("BasePart") or inst:IsA("Model") then
+				addMoney(inst)
+			end
+			if i % 400 == 0 then task.wait() end
+		end
+	end
+
+	local desc = Workspace:GetDescendants()
+	local limit = math.min(#desc, 4500)
+	for i = 1, limit do
+		local inst = desc[i]
+		local n = string.lower(inst.Name)
+		if n == "gundrop" then
+			local p = extractPart(inst)
+			if p then table.insert(guns, p) end
+		elseif #money == 0 and (inst:IsA("BasePart") or inst:IsA("Model")) and hasMoneyName(n) then
+			addMoney(inst)
+		end
+		if i % 600 == 0 then task.wait() end
+	end
+
+	cachedGuns = guns
+	cachedMoney = money
+	isScanning = false
+
+	if statusLbl and statusLbl.Parent then
+		statusLbl.Text = string.format("Cache: %d coins | %d guns", #cachedMoney, #cachedGuns)
+	end
+end
+
+local function touchPart(part)
+	local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not root or not part or not part.Parent then return end
+	if firetouchinterest then
+		pcall(function()
+			firetouchinterest(root, part, 0)
+			firetouchinterest(root, part, 1)
+		end)
+	end
+end
+
+local function tpToCFrame(cf)
+	local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = cf + Vector3.new(0, 1.5, 0)
+	end)
+	return true
+end
+
+local function tpToPlayer(plr)
+	local root = plr and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+	return tpToCFrame(root.CFrame * CFrame.new(0, 0, -3))
+end
+
+local function equipTool(tool)
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if not tool or not hum then return false end
+	if tool.Parent ~= LocalPlayer.Character then
+		pcall(function() hum:EquipTool(tool) end)
+		task.wait(0.1)
+	end
+	return tool.Parent == LocalPlayer.Character
+end
+
+-- ==================== COMBAT ====================
+local function isInSpawnOrProtected(plr, myRoot)
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then return true end
+	if char:FindFirstChildOfClass("ForceField") then return true end
+	if hum.SeatPart then return true end
+	if myRoot and (root.Position - myRoot.Position).Magnitude > Config.SpawnMaxDist then
+		return true
+	end
+	return false
+end
+
+local function killAllMurder()
+	if isBusy then notify("Trwa akcja..."); return end
+	local knife = findTool(LocalPlayer, "knife")
+	if not knife then notify("Nie masz noża (Murder)."); return end
+
+	local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if not myRoot then return end
+	local returnCF = myRoot.CFrame
+
+	isBusy = true
+	notify("Kill All: start (bez spawnu)")
+	task.spawn(function()
+		equipTool(knife)
+		local hits = 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if isUnloaded then break end
+			if plr ~= LocalPlayer and not isInSpawnOrProtected(plr, myRoot) then
+				local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+				if root then
+					tpToCFrame(root.CFrame * CFrame.new(0, 0, -1.8))
+					pcall(function() knife:Activate() end)
+					hits += 1
+					task.wait(0.25)
+				end
+			end
+		end
+		pcall(function()
+			local curRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if curRoot then
+				curRoot.AssemblyLinearVelocity = Vector3.zero
+				curRoot.CFrame = returnCF
+			end
+		end)
+		isBusy = false
+		notify("Kill All koniec (" .. tostring(hits) .. " celów)")
+	end)
+end
+
+local function killMurderSheriff()
+	if isBusy then notify("Trwa akcja..."); return end
+	local murder = select(1, getRolePlayers())
+	local gun = findTool(LocalPlayer, "gun")
+	if not murder or not murder.Character or not gun then notify("Brak mordercy lub broni."); return end
+
+	isBusy = true
+	task.spawn(function()
+		equipTool(gun)
+		local target = murder.Character:FindFirstChild("HumanoidRootPart") or murder.Character:FindFirstChild("Head")
+		local cam = Workspace.CurrentCamera
+		if target and cam then
+			for _ = 1, 5 do
+				if isUnloaded then break end
+				pcall(function()
+					cam.CFrame = CFrame.lookAt(cam.CFrame.Position, target.Position)
+					gun:Activate()
+				end)
+				task.wait(0.1)
+			end
+		end
+		isBusy = false
+		notify("Kill Murder: próba wykonana.")
+	end)
+end
+
+-- ==================== UI ====================
+local function round(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = inst
+end
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(264, 524)
+panel.Position = UDim2.fromScale(0.03, 0.13)
+panel.BackgroundColor3 = Color3.fromRGB(14, 16, 24)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.ClipsDescendants = true
+panel.Parent = gui
+round(panel, 12)
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 40)
+header.BackgroundColor3 = Color3.fromRGB(22, 26, 40)
+header.BorderSizePixel = 0
+header.Parent = panel
+round(header, 12)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.Text = "VOIDWARE // MM2  [RShift]"
+title.TextColor3 = Color3.fromRGB(0, 255, 255)
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, -20, 0, 20)
+statusLbl.Position = UDim2.fromOffset(10, 44)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text = "Cache: 0 coins | 0 guns"
+statusLbl.TextColor3 = Color3.fromRGB(160, 175, 210)
+statusLbl.Font = Enum.Font.Code
+statusLbl.TextSize = 11
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.Parent = panel
+
+local function mkToggle(label, y, getFn, toggleFn)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -20, 0, 30)
+	b.Position = UDim2.fromOffset(10, y)
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 12
+	b.TextColor3 = Color3.fromRGB(245, 248, 255)
+	b.Parent = panel
+	round(b, 8)
+	local function refresh()
+		local st = getFn()
+		b.Text = label .. ": " .. (st and "ON" or "OFF")
+		b.BackgroundColor3 = st and Color3.fromRGB(22, 92, 68) or Color3.fromRGB(30, 34, 48)
+	end
+	refresh()
+	b.MouseButton1Click:Connect(function() toggleFn(); refresh() end)
+end
+
+local function mkAction(label, y, col, cb)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -20, 0, 30)
+	b.Position = UDim2.fromOffset(10, y)
+	b.BackgroundColor3 = col
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.TextColor3 = Color3.fromRGB(255, 255, 255)
+	b.Text = label
+	b.Parent = panel
+	round(b, 8)
+	b.MouseButton1Click:Connect(cb)
+end
+
+local function clearVisuals()
+	for plr, hl in pairs(espEntries) do
+		pcall(function() hl:Destroy() end)
+		espEntries[plr] = nil
+	end
+	for part, bb in pairs(gunBillboards) do
+		pcall(function() bb:Destroy() end)
+		gunBillboards[part] = nil
+	end
+end
+
+mkToggle("Role ESP", 68, function() return Config.RoleESP end, function()
+	Config.RoleESP = not Config.RoleESP
+	if not Config.RoleESP then clearVisuals() end
+end)
+mkToggle("Gun Drop ESP", 104, function() return Config.GunESP end, function()
+	Config.GunESP = not Config.GunESP
+	if not Config.GunESP then clearVisuals() end
+end)
+mkToggle("Smooth FPS Boost", 140, function() return Config.SmoothMode end, function()
+	Config.SmoothMode = not Config.SmoothMode
+	applySmoothMode(Config.SmoothMode)
+end)
+mkToggle("Auto Collect Money", 176, function() return Config.AutoCollectMoney end, function()
+	Config.AutoCollectMoney = not Config.AutoCollectMoney
+	if Config.AutoCollectMoney then task.spawn(rebuildWorldCache) end
+end)
+
+mkAction("Rescan Coins / Guns", 214, Color3.fromRGB(55, 65, 95), function()
+	task.spawn(rebuildWorldCache)
+end)
+
+mkAction("TP -> Murder", 254, Color3.fromRGB(135, 34, 56), function()
+	if not tpToPlayer(select(1, getRolePlayers())) then notify("Brak mordercy.") end
+end)
+mkAction("TP -> Sheriff", 290, Color3.fromRGB(32, 92, 156), function()
+	if not tpToPlayer(select(2, getRolePlayers())) then notify("Brak szeryfa.") end
+end)
+mkAction("TP -> Gun Drop", 326, Color3.fromRGB(145, 110, 24), function()
+	local part = cachedGuns[1]
+	if not part or not part.Parent or not tpToCFrame(part.CFrame) then notify("Brak Gun Drop.") end
+end)
+
+mkAction("Kill All (Murder)", 372, Color3.fromRGB(185, 45, 60), killAllMurder)
+mkAction("Kill Murder (Sheriff)", 408, Color3.fromRGB(36, 120, 195), killMurderSheriff)
+
+mkAction("Unload", 482, Color3.fromRGB(220, 58, 68), function()
+	if isUnloaded then return end
+	isUnloaded = true
+	Config.AutoCollectMoney = false
+	applySmoothMode(false)
+	clearVisuals()
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+	pcall(function() gui:Destroy() end)
+end)
+
+-- ==================== ESP & LOOPS ====================
+local function updateRoleESP()
+	if not Config.RoleESP then return end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if plr ~= LocalPlayer and char then
+			local _, col = getRoleInfo(plr)
+			local hl = espEntries[plr]
+			if not hl or not hl.Parent then
+				hl = Instance.new("Highlight")
+				hl.FillTransparency = 0.72
+				hl.OutlineTransparency = 0.1
+				hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				hl.Parent = gui
+				espEntries[plr] = hl
+			end
+			hl.Adornee = char
+			hl.FillColor = col
+			hl.OutlineColor = col
+		elseif espEntries[plr] then
+			pcall(function() espEntries[plr]:Destroy() end)
+			espEntries[plr] = nil
+		end
+	end
+end
+
+local function updateGunESP()
+	if not Config.GunESP then return end
+	local active = {}
+	for _, part in ipairs(cachedGuns) do
+		if part and part.Parent then
+			active[part] = true
+			if not gunBillboards[part] then
+				local bb = Instance.new("BillboardGui")
+				bb.Adornee = part
+				bb.Size = UDim2.fromOffset(92, 22)
+				bb.StudsOffset = Vector3.new(0, 2, 0)
+				bb.AlwaysOnTop = true
+				bb.Parent = gui
+
+				local lbl = Instance.new("TextLabel")
+				lbl.Size = UDim2.fromScale(1, 1)
+				lbl.BackgroundColor3 = Color3.fromRGB(20, 18, 10)
+				lbl.BackgroundTransparency = 0.25
+				lbl.TextColor3 = Color3.fromRGB(250, 204, 21)
+				lbl.Font = Enum.Font.GothamBold
+				lbl.TextSize = 11
+				lbl.Text = "GUN DROP"
+				lbl.Parent = bb
+				gunBillboards[part] = bb
+			end
+		end
+	end
+	for part, bb in pairs(gunBillboards) do
+		if not active[part] then
+			pcall(function() bb:Destroy() end)
+			gunBillboards[part] = nil
+		end
+	end
+end
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+	if isUnloaded or gp or togglingMenu then return end
+	if input.KeyCode == Config.MenuKey then
+		togglingMenu = true
+		menuOpen = not menuOpen
+		if menuOpen then
+			panel.Visible = true
+			local t = TweenService:Create(panel, TweenInfo.new(0.14, Enum.EasingStyle.Quad), { Size = UDim2.fromOffset(264, 524) })
+			t:Play()
+			t.Completed:Once(function() togglingMenu = false end)
+		else
+			local t = TweenService:Create(panel, TweenInfo.new(0.12, Enum.EasingStyle.Quad), { Size = UDim2.fromOffset(264, 40) })
+			t:Play()
+			t.Completed:Once(function()
+				if not menuOpen then panel.Visible = false end
+				togglingMenu = false
+			end)
+		end
+	end
+end))
+
+task.spawn(function()
+	while not isUnloaded do
+		pcall(rebuildWorldCache)
+		pcall(updateRoleESP)
+		pcall(updateGunESP)
+		task.wait(2.5)
+	end
+end)
+
+task.spawn(function()
+	while not isUnloaded do
+		task.wait(0.35)
+		if Config.AutoCollectMoney and not isBusy then
+			local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if root then
+				local best, bestD = nil, Config.CollectRadius
+				for _, part in ipairs(cachedMoney) do
+					if part and part.Parent then
+						local d = (part.Position - root.Position).Magnitude
+						if d < bestD then bestD = d; best = part end
+					end
+				end
+				if best then
+					tpToCFrame(best.CFrame)
+					touchPart(best)
+				end
+			end
+		end
+	end
+end)
+
+notify("Załadowano VoidWare MM2")
